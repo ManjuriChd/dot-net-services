@@ -1,0 +1,25 @@
+@PredictiveSearch.Api_HostAddress = http://localhost:5080
+
+### Full catalog, first page
+GET {{PredictiveSearch.Api_HostAddress}}/api/models?sortKey=globalUsage&sortDir=desc&offset=0&limit=20
+Accept: application/json
+
+###
+
+### Search, including typo tolerance (gemni -> Gemini)
+GET {{PredictiveSearch.Api_HostAddress}}/api/models?q=gemni&sortKey=globalUsage&sortDir=desc&offset=0&limit=20
+Accept: application/json
+
+###
+
+### Exact provider
+GET {{PredictiveSearch.Api_HostAddress}}/api/models?q=Google&sortKey=modelName&sortDir=asc&offset=0&limit=20
+Accept: application/json
+
+###
+
+### Type-ahead
+GET {{PredictiveSearch.Api_HostAddress}}/api/models/suggestions?q=gemni
+Accept: application/json
+
+###
