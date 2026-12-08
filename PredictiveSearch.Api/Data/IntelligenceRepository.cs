@@ -4,7 +4,14 @@ using PredictiveSearch.Api.Models;
 
 namespace PredictiveSearch.Api.Data;
 
-public sealed class IntelligenceRepository(NpgsqlDataSource dataSource)
+public interface IIntelligenceRepository
+{
+    Task<ModelPage> SearchAsync(ModelSearch search, CancellationToken cancellationToken);
+
+    Task<IReadOnlyList<SuggestionItem>> SuggestAsync(string term, CancellationToken cancellationToken);
+}
+
+public sealed class IntelligenceRepository(NpgsqlDataSource dataSource) : IIntelligenceRepository
 {
     private const int CommandTimeoutSeconds = 120;
 

@@ -17,7 +17,7 @@ if (string.IsNullOrWhiteSpace(connectionString))
 }
 
 builder.Services.AddNpgsqlDataSource(connectionString);
-builder.Services.AddScoped<IntelligenceRepository>();
+builder.Services.AddScoped<IIntelligenceRepository, IntelligenceRepository>();
 
 var origins = builder.Configuration.GetSection("Cors:Origins").Get<string[]>() ?? [];
 builder.Services.AddCors(options =>
@@ -72,7 +72,7 @@ if (app.Environment.IsDevelopment())
 }
 
 app.MapGet("/api/models", async (
-    IntelligenceRepository repository,
+    IIntelligenceRepository repository,
     string? q,
     string? sortKey,
     string? sortDir,
@@ -100,7 +100,7 @@ app.MapGet("/api/models", async (
 .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
 
 app.MapGet("/api/models/suggestions", async (
-    IntelligenceRepository repository,
+    IIntelligenceRepository repository,
     string? q,
     CancellationToken cancellationToken) =>
 {
@@ -125,3 +125,5 @@ app.MapGet("/api/models/suggestions", async (
 .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
 
 app.Run();
+
+public partial class Program;
