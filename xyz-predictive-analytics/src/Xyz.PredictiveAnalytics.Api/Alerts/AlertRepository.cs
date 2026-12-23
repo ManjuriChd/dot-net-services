@@ -60,7 +60,15 @@ public interface IAlertRepository
         Guid alertId,
         string status,
         CancellationToken cancellationToken);
+
+    Task<WorkOrderDto?> CreateWorkOrderAsync(
+        Guid userId, Guid alertId, string action, DateOnly? dueDate, CancellationToken cancellationToken);
+
+    Task<(AlertUpdateOutcome Outcome, AlertDto? Alert)> MarkFalsePositiveAsync(
+        Guid userId, Guid alertId, CancellationToken cancellationToken);
 }
+
+public sealed record WorkOrderDto(Guid Id, Guid AssetId, Guid AlertId, string Action, DateOnly? DueDate, string Status);
 
 public sealed class AlertRepository(NpgsqlDataSource dataSource) : IAlertRepository
 {
@@ -153,6 +161,72 @@ public sealed class AlertRepository(NpgsqlDataSource dataSource) : IAlertReposit
         }
 
         await transaction.CommitAsync(cancellationToken);
+
+        await using var reload = dataSource.CreateCommand($"{SelectAlert} AND al.id = @id");
+        reload.Parameters.AddWithValue("userId", userId);
+        reload.Parameters.AddWithValue("id", alertId);
+        return (AlertUpdateOutcome.Updated, (await ReadAsync(reload, cancellationToken)).Single());
+    }
+
+    public async Task<WorkOrderDto?> CreateWorkOrderAsync(
+        Guid userId, Guid alertId, string action, DateOnly? dueDate, CancellationToken cancellationToken)
+    {
+        await using var find = dataSource.CreateCommand($"{SelectAlert} AND al.id = @id");
+        find.Parameters.AddWithValue("userId", userId);
+        find.Parameters.AddWithValue("id", alertId);
+        var alert = (await ReadAsync(find, cancellationToken)).SingleOrDefault();
+        if (alert is null)
+        {
+            return null;
+        }
+
+        await using var insert = dataSource.CreateCommand("""
+            INSERT INTO industrial.maintenance_actions (asset_id, action, due_date, completion_status)
+            VALUES (@assetId, @action, @dueDate, 'planned')
+            RETURNING id
+            """);
+        insert.Parameters.AddWithValue("assetId", alert.AssetId);
+        insert.Parameters.AddWithValue("action", action);
+        insert.Parameters.Add(new NpgsqlParameter("dueDate", NpgsqlTypes.NpgsqlDbType.Date)
+        {
+            Value = dueDate is { } date ? date : DBNull.Value
+        });
+        var id = (Guid)(await insert.ExecuteScalarAsync(cancellationToken))!;
+
+        if (alert.Status is "generated" or "notified")
+        {
+            await UpdateStatusAsync(userId, alertId, AlertStatuses.Acknowledged, cancellationToken);
+        }
+
+        return new WorkOrderDto(id, alert.AssetId, alertId, action, dueDate, "planned");
+    }
+
+    public async Task<(AlertUpdateOutcome Outcome, AlertDto? Alert)> MarkFalsePositiveAsync(
+        Guid userId, Guid alertId, CancellationToken cancellationToken)
+    {
+        await using var find = dataSource.CreateCommand($"{SelectAlert} AND al.id = @id");
+        find.Parameters.AddWithValue("userId", userId);
+        find.Parameters.AddWithValue("id", alertId);
+        var alert = (await ReadAsync(find, cancellationToken)).SingleOrDefault();
+        if (alert is null)
+        {
+            return (AlertUpdateOutcome.NotFound, null);
+        }
+
+        if (alert.Status is "resolved" or "closed")
+        {
+            return (AlertUpdateOutcome.InvalidTransition, alert);
+        }
+
+        await using var update = dataSource.CreateCommand("""
+            UPDATE industrial.alerts
+            SET status = 'closed',
+                resolved_at = coalesce(resolved_at, now()),
+                detail = detail || ' Marked as a false positive.'
+            WHERE id = @id
+            """);
+        update.Parameters.AddWithValue("id", alertId);
+        await update.ExecuteNonQueryAsync(cancellationToken);
 
         await using var reload = dataSource.CreateCommand($"{SelectAlert} AND al.id = @id");
         reload.Parameters.AddWithValue("userId", userId);

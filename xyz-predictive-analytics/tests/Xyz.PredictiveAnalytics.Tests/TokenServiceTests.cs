@@ -14,19 +14,19 @@ public class TokenServiceTests
             Issuer = "xyz-tests",
             Audience = "xyz-tests",
             SigningKey = ApiFactory.SigningKey,
-            AccessTokenMinutes = 120,
+            AccessTokenMinutes = 30,
             RefreshTokenDays = 14
         }),
         TimeProvider.System);
 
     [Fact]
-    public void Access_token_lasts_exactly_two_hours()
+    public void Access_token_lasts_exactly_thirty_minutes()
     {
         var token = CreateService().CreateAccessToken(Admin, Guid.NewGuid());
 
-        Assert.Equal(TimeSpan.FromHours(2), token.ExpiresAt - token.IssuedAt);
+        Assert.Equal(TimeSpan.FromMinutes(30), token.ExpiresAt - token.IssuedAt);
         var jwt = new JsonWebToken(token.Token);
-        Assert.Equal(7200, (jwt.ValidTo - jwt.IssuedAt).TotalSeconds);
+        Assert.Equal(1800, (jwt.ValidTo - jwt.IssuedAt).TotalSeconds);
     }
 
     [Fact]

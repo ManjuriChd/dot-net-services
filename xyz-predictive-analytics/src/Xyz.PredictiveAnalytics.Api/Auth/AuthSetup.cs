@@ -1,6 +1,7 @@
 using System.Text;
 using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
 
@@ -65,9 +66,19 @@ public static class AuthSetup
                 };
             });
 
+        services.AddMemoryCache();
+        services.AddScoped<IPermissionStore, PermissionStore>();
+        services.AddScoped<IAuthorizationHandler, SessionPermissionHandler>();
+
         services.AddAuthorizationBuilder()
-            .AddPolicy(Policies.AdminOnly, policy => policy.RequireRole(Roles.Admin))
-            .AddPolicy(Policies.ManagerOrAdmin, policy => policy.RequireRole(Roles.Admin, Roles.Manager));
+            .AddPolicy(Policies.AdminOnly, policy => policy.RequireRole(Roles.Admin, "admin"))
+            .AddPolicy(Policies.ManagerOrAdmin, policy => policy.RequireRole(Roles.Admin, Roles.Manager, "admin", "manager"))
+            .AddPolicy(Policies.AssetsWrite, policy =>
+                policy.AddRequirements(new TablePermissionRequirement("core.assets", "write")))
+            .AddPolicy(Policies.ImportsRead, policy =>
+                policy.AddRequirements(new TablePermissionRequirement("ops.import_jobs", "read")))
+            .AddPolicy(Policies.RequireAnyUser, policy =>
+                policy.RequireRole(Roles.User, Roles.Manager, Roles.Admin, "user", "manager", "admin"));
 
         services.AddRateLimiter(options =>
         {

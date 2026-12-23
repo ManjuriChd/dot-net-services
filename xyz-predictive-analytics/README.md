@@ -2,9 +2,9 @@
 
 .NET 10 API for the XYZ predictive analytics product described in *Industrial Predictive Analytics Architecture* (revision 1.2). It provides:
 
-- **Sign-in with JWT.** Access tokens last 2 hours. A rotating refresh token lives in an HttpOnly cookie. Logout revokes the session immediately, and signing in again issues a new JWT.
-- **Roles from the database:** `admin`, `manager` and `user`.
-- **Admin-only CSV upload.** Files are parsed in the background and seeded into PostgreSQL. Managers and users get `403`.
+- **Sign-in with JWT.** Access tokens last 30 minutes. A rotating refresh token lives in an HttpOnly cookie. Logout revokes the session immediately, and signing in again issues a new JWT.
+- **Roles in the token:** `Admin`, `Manager` and `User`. Login freezes table permissions into a session snapshot.
+- **CSV upload.** Admin can upload assets, sensors, telemetry, or the combined plant file. Users can upload telemetry for assigned sites. Managers are read-only. Files are parsed in the background.
 - **Two dashboards.** The admin dashboard covers data volume, quality, import history and users. The operations dashboard, for every role, covers asset health and open alarms.
 - **Alarm detection.** Limit breaches and 3σ/4σ anomalies are detected, and every user who can see the plant gets a message, stored in the inbox and pushed live over SignalR.
 - **Assets, sensor trends, and the alarm workflow:** acknowledge, investigate, resolve, close.
@@ -51,10 +51,12 @@ dotnet test
 
 The tests run the real HTTP pipeline (JWT validation, role policies, cookies, rate limiting) with in-memory fakes for the database. They cover:
 
-- The 2-hour token lifetime.
+- The 30-minute token lifetime and `Admin` role claim.
 - Refresh rotation.
-- Logout revocation, and a new JWT on re-login.
-- Upload returns `403` for manager and user, `401` with no token, `202` for admin, and `400` for other file types.
+- Logout revocation, force logout, and a new JWT on re-login.
+- Combined upload returns `403` for manager, `401` with no token, `202` for admin, and `400` for other file types.
+- User telemetry upload is accepted; user asset upload is `403`.
+- Manager overview is forbidden for users. A stale permission version returns `409`.
 - Admin-only dashboard access.
 - The CSV parser.
 
@@ -70,9 +72,9 @@ The tests run the real HTTP pipeline (JWT validation, role policies, cookies, ra
 |---|---|---|
 | `ConnectionStrings:Xyz` | — | Required. Key/value or `postgres://` URL. |
 | `Auth:SigningKey` | empty | Required, at least 32 bytes. Only Development has one. |
-| `Auth:AccessTokenMinutes` | 120 | Access token (JWT) lifetime. |
+| `Auth:AccessTokenMinutes` | 30 | Access token (JWT) lifetime. |
 | `Auth:RefreshTokenDays` | 14 | Refresh cookie lifetime; rotated on every refresh. |
-| `Import:MaxFileBytes` | 26214400 | 25 MB upload limit. |
+| `Import:MaxFileBytes` | 20971520 | 20 MB upload limit. |
 | `Import:OrganizationCode` | XYZ | Organization that imported plants belong to. |
 | `Import:StoragePath` | temp folder | Where uploads wait for the import worker. |
 | `Simulator:Enabled` | false (true in Development) | Appends a reading per sensor every `IntervalSeconds`, with occasional spikes so alarms can be demonstrated. |
@@ -84,18 +86,26 @@ Environment variables use `__`, for example `ConnectionStrings__Xyz` and `Auth__
 
 | Method | Path | Who | Purpose |
 |---|---|---|---|
-| POST | `/api/auth/login` | anyone | Email and password. Returns `{ accessToken, expiresAt, expiresInSeconds, user }` and sets the `xyz_refresh` cookie. Limited to 10 attempts per minute per IP. |
-| POST | `/api/auth/refresh` | refresh cookie | New 2-hour token. The old refresh token stops working. |
-| POST | `/api/auth/logout` | refresh cookie or token | Revokes the session; its access tokens get `401` at once. |
+| POST | `/api/auth/login` | anyone | Email and password. Returns a 30-minute token, freezes table permissions, and sets the `xyz_refresh` cookie. Limited to 10 attempts per minute per IP. |
+| POST | `/api/auth/refresh` | refresh cookie | New 30-minute token. The old refresh token stops working. |
+| POST | `/api/auth/logout` | refresh cookie or token | Revokes the session and its permission snapshot. |
+| POST | `/api/auth/users/{userId}/force-logout` | **admin** | Revokes every session for that user. |
 | GET | `/api/auth/me` | signed in | Current user and role. |
-| POST | `/api/data/upload` | **admin** | Multipart `file` field, `.csv` only. Returns `202` with the import job. |
-| GET | `/api/data/uploads`, `/api/data/uploads/{id}` | **admin** | Import history, and one job with its row errors. |
+| GET | `/api/permissions` | **admin** | Role table permissions and versions. |
+| PUT | `/api/permissions/{id}` | **admin** | `{ canRead, canWrite, expectedVersion }`. Returns `409` when the version is stale. |
+| POST | `/api/imports/csv` | admin, user | Multipart `file` and `importType` (`assets`, `sensors`, `telemetry`). Users may upload telemetry only. |
+| POST | `/api/data/upload` | **admin** | Combined plant CSV. Returns `202` with the import job. |
+| GET | `/api/imports`, `/api/imports/{id}`, `/api/data/uploads`, `/api/data/uploads/{id}` | signed in | Import history. Managers and admins see every upload; users see their own. |
 | GET | `/api/dashboard/admin-summary` | **admin** | Admin dashboard. |
+| GET | `/api/dashboard/overview` | manager, admin | Availability, MTBF, MTTR, downtime, and alert age. |
 | GET | `/api/dashboard/ops-summary` | signed in | Operations dashboard for visible plants. |
+| GET | `/api/admin/connectors`, `/api/admin/model-drift`, `/api/admin/audit` | **admin** | Connector health, drift, and audit log. |
 | GET | `/api/assets`, `/api/assets/{id}` | signed in | Assets; one asset with its sensors and latest values. |
 | GET | `/api/sensors/{id}/readings?from&to&limit` | signed in | Trend data. Defaults to the 7 days up to the latest reading. |
 | GET | `/api/alerts?openOnly&severity&assetId` | signed in | Alarms on visible plants. |
 | PATCH | `/api/alerts/{id}` | signed in | `{ "status": "acknowledged" \| "investigating" }` for anyone; `resolved` and `closed` for manager or admin. |
+| POST | `/api/alerts/{id}/work-order` | signed in | `{ "action", "dueDate" }`. Creates a work order and acknowledges the alarm. |
+| POST | `/api/alerts/{id}/false-positive` | signed in | Closes the alarm as a false positive. |
 | GET | `/api/messages?unreadOnly` | signed in | Your inbox and unread count. |
 | PATCH | `/api/messages/{id}/read`, `/api/messages/read-all` | signed in | Mark messages as read. |
 | WS | `/hubs/alarms` | signed in | SignalR. Events: `message` (a new inbox message for you) and `readingsUpdated`. Browsers pass the token as `?access_token=`. |

@@ -5,7 +5,7 @@ public sealed class ImportOptions
     public const string SectionName = "Import";
 
     /// <summary>Upper bound per upload. Kestrel rejects request bodies over 30 MB by default, so keep this below that.</summary>
-    public long MaxFileBytes { get; set; } = 25 * 1024 * 1024;
+    public long MaxFileBytes { get; set; } = 20 * 1024 * 1024;
 
     /// <summary>Organization that imported plants are created under (seeded by postgres-db-code).</summary>
     public string OrganizationCode { get; set; } = "XYZ";

@@ -2,6 +2,8 @@ using System.Security.Claims;
 using Xyz.PredictiveAnalytics.Api.Audit;
 using Xyz.PredictiveAnalytics.Api.Auth;
 
+// Work-order and false-positive actions live on the same alarm resource.
+
 namespace Xyz.PredictiveAnalytics.Api.Alerts;
 
 public sealed record UpdateAlertRequest(string? Status);
@@ -12,7 +14,7 @@ public static class AlertEndpoints
 
     public static IEndpointRouteBuilder MapAlertEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/alerts").WithTags("Alerts").RequireAuthorization();
+        var group = app.MapGroup("/api/alerts").WithTags("Alerts").RequireAuthorization(Policies.RequireAnyUser);
 
         group.MapGet("/", async (
                 ClaimsPrincipal user,
@@ -45,7 +47,8 @@ public static class AlertEndpoints
                 CancellationToken cancellationToken) =>
             {
                 var status = request.Status?.Trim().ToLowerInvariant();
-                var allowed = user.IsInRole(Roles.Admin) || user.IsInRole(Roles.Manager)
+                var role = Roles.Canonical(user.GetRole());
+                var allowed = role is Roles.Admin or Roles.Manager
                     ? new[] { AlertStatuses.Acknowledged, AlertStatuses.Investigating, AlertStatuses.Resolved, AlertStatuses.Closed }
                     : new[] { AlertStatuses.Acknowledged, AlertStatuses.Investigating };
 
@@ -81,6 +84,57 @@ public static class AlertEndpoints
             })
             .WithSummary("Move an alarm forward: anyone can acknowledge or investigate; managers and admins can resolve or close.");
 
+        group.MapPost("/{id:guid}/work-order", CreateWorkOrderAsync)
+            .WithSummary("Create a work order for the alarm's asset and acknowledge the alarm.");
+
+        group.MapPost("/{id:guid}/false-positive", MarkFalsePositiveAsync)
+            .WithSummary("Close the alarm as a false positive.");
+
         return app;
+    }
+
+    public sealed record WorkOrderRequest(string? Action, DateOnly? DueDate);
+
+    private static async Task<IResult> CreateWorkOrderAsync(
+        Guid id,
+        WorkOrderRequest request,
+        ClaimsPrincipal user,
+        IAlertRepository alerts,
+        IAuditLog audit,
+        CancellationToken cancellationToken)
+    {
+        var action = string.IsNullOrWhiteSpace(request.Action) ? "Inspect asset" : request.Action.Trim();
+        var created = await alerts.CreateWorkOrderAsync(user.GetUserId(), id, action, request.DueDate, cancellationToken);
+        if (created is null)
+        {
+            return Results.NotFound();
+        }
+
+        await audit.WriteAsync(user.GetUserId(), "work_order", "alert", id.ToString(), new { action }, cancellationToken);
+        return Results.Ok(created);
+    }
+
+    private static async Task<IResult> MarkFalsePositiveAsync(
+        Guid id,
+        ClaimsPrincipal user,
+        IAlertRepository alerts,
+        IAuditLog audit,
+        CancellationToken cancellationToken)
+    {
+        var (outcome, alert) = await alerts.MarkFalsePositiveAsync(user.GetUserId(), id, cancellationToken);
+        if (outcome == AlertUpdateOutcome.NotFound)
+        {
+            return Results.NotFound();
+        }
+
+        if (outcome == AlertUpdateOutcome.InvalidTransition)
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status409Conflict,
+                title: "The alarm is already resolved or closed.");
+        }
+
+        await audit.WriteAsync(user.GetUserId(), "false_positive", "alert", id.ToString(), null, cancellationToken);
+        return Results.Ok(alert);
     }
 }

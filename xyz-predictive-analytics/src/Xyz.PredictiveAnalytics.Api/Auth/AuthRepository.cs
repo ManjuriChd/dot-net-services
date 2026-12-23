@@ -7,6 +7,8 @@ public sealed record ClientInfo(string? UserAgent, string? IpAddress);
 
 public sealed record RotatedSession(AuthenticatedUser User, Guid SessionId);
 
+public sealed record EndedSession(Guid UserId, Guid SessionId);
+
 public interface IAuthRepository
 {
     Task<AuthenticatedUser?> VerifyCredentialsAsync(string email, string password, CancellationToken cancellationToken);
@@ -30,11 +32,13 @@ public interface IAuthRepository
         CancellationToken cancellationToken);
 
     /// <summary>Revokes every token in the session the refresh token belongs to. Returns the session's user, if any token was live.</summary>
-    Task<Guid?> EndSessionByRefreshTokenAsync(byte[] presentedHash, CancellationToken cancellationToken);
+    Task<EndedSession?> EndSessionByRefreshTokenAsync(byte[] presentedHash, CancellationToken cancellationToken);
 
     Task<Guid?> EndSessionAsync(Guid sessionId, CancellationToken cancellationToken);
 
     Task<bool> IsSessionActiveAsync(Guid sessionId, CancellationToken cancellationToken);
+
+    Task<IReadOnlyList<Guid>> EndUserSessionsAsync(Guid userId, CancellationToken cancellationToken);
 }
 
 public sealed class AuthRepository(NpgsqlDataSource dataSource) : IAuthRepository
@@ -120,7 +124,8 @@ public sealed class AuthRepository(NpgsqlDataSource dataSource) : IAuthRepositor
 
             oldTokenId = reader.GetGuid(0);
             sessionId = reader.GetGuid(1);
-            user = new AuthenticatedUser(reader.GetGuid(2), reader.GetString(3), reader.GetString(4), reader.GetString(5));
+            user = new AuthenticatedUser(
+                reader.GetGuid(2), reader.GetString(3), reader.GetString(4), Roles.Canonical(reader.GetString(5)));
         }
 
         Guid newTokenId;
@@ -148,17 +153,20 @@ public sealed class AuthRepository(NpgsqlDataSource dataSource) : IAuthRepositor
         return new RotatedSession(user, sessionId);
     }
 
-    public async Task<Guid?> EndSessionByRefreshTokenAsync(byte[] presentedHash, CancellationToken cancellationToken)
+    public async Task<EndedSession?> EndSessionByRefreshTokenAsync(byte[] presentedHash, CancellationToken cancellationToken)
     {
         await using var command = dataSource.CreateCommand("""
             UPDATE auth.refresh_tokens
             SET revoked_at = now()
             WHERE session_id = (SELECT session_id FROM auth.refresh_tokens WHERE token_hash = @hash)
               AND revoked_at IS NULL
-            RETURNING user_id
+            RETURNING user_id, session_id
             """);
         command.Parameters.Add(new NpgsqlParameter("hash", NpgsqlDbType.Bytea) { Value = presentedHash });
-        return await command.ExecuteScalarAsync(cancellationToken) as Guid?;
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken)
+            ? new EndedSession(reader.GetGuid(0), reader.GetGuid(1))
+            : null;
     }
 
     public async Task<Guid?> EndSessionAsync(Guid sessionId, CancellationToken cancellationToken)
@@ -171,6 +179,25 @@ public sealed class AuthRepository(NpgsqlDataSource dataSource) : IAuthRepositor
             """);
         command.Parameters.AddWithValue("sessionId", sessionId);
         return await command.ExecuteScalarAsync(cancellationToken) as Guid?;
+    }
+
+    public async Task<IReadOnlyList<Guid>> EndUserSessionsAsync(Guid userId, CancellationToken cancellationToken)
+    {
+        await using var command = dataSource.CreateCommand("""
+            UPDATE auth.refresh_tokens
+            SET revoked_at = now()
+            WHERE user_id = @userId AND revoked_at IS NULL
+            RETURNING session_id
+            """);
+        command.Parameters.AddWithValue("userId", userId);
+        var ids = new List<Guid>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            ids.Add(reader.GetGuid(0));
+        }
+
+        return ids.Distinct().ToList();
     }
 
     public async Task<bool> IsSessionActiveAsync(Guid sessionId, CancellationToken cancellationToken)
@@ -211,6 +238,7 @@ public sealed class AuthRepository(NpgsqlDataSource dataSource) : IAuthRepositor
             return null;
         }
 
-        return new AuthenticatedUser(reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetString(3));
+        return new AuthenticatedUser(
+            reader.GetGuid(0), reader.GetString(1), reader.GetString(2), Roles.Canonical(reader.GetString(3)));
     }
 }

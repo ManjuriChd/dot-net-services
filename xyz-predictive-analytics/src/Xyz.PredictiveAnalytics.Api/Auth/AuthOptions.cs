@@ -11,7 +11,7 @@ public sealed class AuthOptions
     /// <summary>HMAC-SHA256 key, at least 32 bytes. Supply through user secrets or the Auth__SigningKey environment variable.</summary>
     public string SigningKey { get; set; } = "";
 
-    public int AccessTokenMinutes { get; set; } = 120;
+    public int AccessTokenMinutes { get; set; } = 30;
 
     public int RefreshTokenDays { get; set; } = 14;
 

@@ -14,6 +14,16 @@ public sealed class AlarmHub : Hub
     public const string Path = "/hubs/alarms";
     public const string MessageEvent = "message";
     public const string ReadingsUpdatedEvent = "readingsUpdated";
+
+    public override async Task OnConnectedAsync()
+    {
+        if (Roles.Canonical(Context.User?.GetRole()) == Roles.Admin)
+        {
+            await Groups.AddToGroupAsync(Context.ConnectionId, "Admins");
+        }
+
+        await base.OnConnectedAsync();
+    }
 }
 
 public sealed class SubjectUserIdProvider : IUserIdProvider

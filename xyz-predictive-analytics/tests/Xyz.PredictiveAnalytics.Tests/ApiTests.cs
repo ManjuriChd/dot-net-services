@@ -65,13 +65,13 @@ public sealed class ApiTests : IDisposable
     private const string SampleCsv = "plant_code,asset_code,sensor_tag,timestamp_utc,value\nP,A,S,2026-12-14T00:00:00Z,1\n";
 
     [Fact]
-    public async Task Login_issues_two_hour_token_and_http_only_refresh_cookie()
+    public async Task Login_issues_thirty_minute_token_and_http_only_refresh_cookie()
     {
         var response = await _client.PostAsJsonAsync("/api/auth/login", new LoginRequest("ADMIN@xyz.local", "Admin@123"));
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         var body = (await response.Content.ReadFromJsonAsync<SessionResponse>())!;
-        Assert.Equal(7200, body.ExpiresInSeconds);
+        Assert.Equal(1800, body.ExpiresInSeconds);
         Assert.Equal(Roles.Admin, body.User.Role);
 
         var cookie = response.Headers.GetValues("Set-Cookie").Single(h => h.StartsWith(CookieName + "="));
@@ -99,7 +99,7 @@ public sealed class ApiTests : IDisposable
         Assert.Equal(HttpStatusCode.OK, refreshed.StatusCode);
         var body = (await refreshed.Content.ReadFromJsonAsync<SessionResponse>())!;
         Assert.NotEqual(new JsonWebToken(session.Body.AccessToken).Id, new JsonWebToken(body.AccessToken).Id);
-        Assert.Equal(7200, body.ExpiresInSeconds);
+        Assert.Equal(1800, body.ExpiresInSeconds);
 
         var reused = await SendAsync(HttpMethod.Post, "/api/auth/refresh", refreshCookie: session.RefreshCookie);
         Assert.Equal(HttpStatusCode.Unauthorized, reused.StatusCode);
@@ -124,18 +124,37 @@ public sealed class ApiTests : IDisposable
         Assert.Equal(HttpStatusCode.OK, (await SendAsync(HttpMethod.Get, "/api/auth/me", again.Body.AccessToken)).StatusCode);
     }
 
-    [Theory]
-    [InlineData("manager@xyz.local", "Manager@123")]
-    [InlineData("user@xyz.local", "User@123")]
-    public async Task Managers_and_users_cannot_upload(string email, string password)
+    [Fact]
+    public async Task Managers_cannot_upload()
     {
-        var session = await LoginAsync(email, password);
+        var session = await LoginAsync("manager@xyz.local", "Manager@123");
 
         var response = await SendAsync(HttpMethod.Post, "/api/data/upload", session.Body.AccessToken,
             content: UploadOf("readings.csv", SampleCsv));
 
         Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+
+        var telemetry = UploadOf("telemetry.csv", "time,tag_name,value,quality_code\n2026-12-14T00:00:00Z,BEARING_TEMP,61.5,good\n");
+        telemetry.Add(new StringContent("telemetry"), "importType");
+        var blueprint = await SendAsync(HttpMethod.Post, "/api/imports/csv", session.Body.AccessToken, content: telemetry);
+        Assert.Equal(HttpStatusCode.Forbidden, blueprint.StatusCode);
         Assert.Empty(_factory.Imports.Jobs);
+    }
+
+    [Fact]
+    public async Task Users_can_upload_telemetry_but_not_assets()
+    {
+        var session = await LoginAsync("user@xyz.local", "User@123");
+        var telemetry = UploadOf("telemetry.csv", "time,tag_name,value,quality_code\n2026-12-14T00:00:00Z,BEARING_TEMP,61.5,good\n");
+        telemetry.Add(new StringContent("telemetry"), "importType");
+
+        var accepted = await SendAsync(HttpMethod.Post, "/api/imports/csv", session.Body.AccessToken, content: telemetry);
+        Assert.Equal(HttpStatusCode.Accepted, accepted.StatusCode);
+
+        var assets = UploadOf("assets.csv", "site_id,asset_code,name,asset_type\nPLANT-NORTH,PUMP-1,Pump,Pump\n");
+        assets.Add(new StringContent("assets"), "importType");
+        var forbidden = await SendAsync(HttpMethod.Post, "/api/imports/csv", session.Body.AccessToken, content: assets);
+        Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
     }
 
     [Fact]
@@ -181,6 +200,44 @@ public sealed class ApiTests : IDisposable
         Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
 
         var history = await SendAsync(HttpMethod.Get, "/api/data/uploads", manager.Body.AccessToken);
-        Assert.Equal(HttpStatusCode.Forbidden, history.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, history.StatusCode);
+
+        var overview = await SendAsync(HttpMethod.Get, "/api/dashboard/overview", manager.Body.AccessToken);
+        Assert.NotEqual(HttpStatusCode.Forbidden, overview.StatusCode);
+        Assert.NotEqual(HttpStatusCode.Unauthorized, overview.StatusCode);
+    }
+
+    [Fact]
+    public async Task User_cannot_open_manager_overview()
+    {
+        var user = await LoginAsync("user@xyz.local", "User@123");
+        var response = await SendAsync(HttpMethod.Get, "/api/dashboard/overview", user.Body.AccessToken);
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Stale_permission_version_returns_conflict()
+    {
+        var admin = await LoginAsync("admin@xyz.local", "Admin@123");
+        var id = Guid.Parse("11111111-1111-1111-1111-111111111111");
+        var response = await SendAsync(HttpMethod.Put, $"/api/permissions/{id}", admin.Body.AccessToken,
+            content: JsonContent.Create(new UpdatePermissionRequest(true, false, 99)));
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Force_logout_ends_the_target_session()
+    {
+        var admin = await LoginAsync("admin@xyz.local", "Admin@123");
+        var user = await LoginAsync("user@xyz.local", "User@123");
+
+        var forced = await SendAsync(
+            HttpMethod.Post,
+            $"/api/auth/users/{FakeAuthRepository.User.Id}/force-logout",
+            admin.Body.AccessToken);
+        Assert.Equal(HttpStatusCode.NoContent, forced.StatusCode);
+
+        var me = await SendAsync(HttpMethod.Get, "/api/auth/me", user.Body.AccessToken);
+        Assert.Equal(HttpStatusCode.Unauthorized, me.StatusCode);
     }
 }

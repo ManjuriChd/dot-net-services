@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Options;
+using Xyz.PredictiveAnalytics.Api.Auth;
 using Xyz.PredictiveAnalytics.Api.Messaging;
 
 namespace Xyz.PredictiveAnalytics.Api.DataImport;
@@ -8,6 +9,7 @@ public sealed class ImportWorker(
     ImportQueue queue,
     ImportFileStore files,
     IImportRepository imports,
+    IBlueprintImportService blueprint,
     IMessageRepository messages,
     IAlarmNotifier notifier,
     AlarmEvaluator alarms,
@@ -57,6 +59,12 @@ public sealed class ImportWorker(
         ParseResult? parsed = null;
         try
         {
+            if (ImportKinds.Blueprint.Contains(job.ImportType))
+            {
+                await ProcessBlueprintAsync(job, settings.MaxStoredErrors, cancellationToken);
+                return;
+            }
+
             using (var reader = files.OpenText(job.Id, job.FileType))
             {
                 parsed = ImportFileParser.Parse(reader, job.FileType, settings.MaxStoredErrors);
@@ -94,6 +102,44 @@ public sealed class ImportWorker(
         {
             logger.LogError(ex, "Import {JobId} failed", job.Id);
             await FailAsync(job, "The file could not be imported. Check the API log for details.", parsed, cancellationToken);
+        }
+        finally
+        {
+            files.Delete(job.Id, job.FileType);
+        }
+    }
+
+    private async Task ProcessBlueprintAsync(ImportJob job, int maxErrors, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var reader = files.OpenText(job.Id, job.FileType);
+            var role = await imports.GetUploaderRoleAsync(job.UserId, cancellationToken) ?? "user";
+            var result = await blueprint.ImportAsync(job.UserId, role, job.ImportType, reader, maxErrors, cancellationToken);
+            var parsed = new ParseResult([], result.RowsRead, result.RowsRejected, result.Errors, result.FatalError);
+            if (result.FatalError is not null)
+            {
+                await FailAsync(job, result.FatalError, parsed, cancellationToken);
+                return;
+            }
+
+            await imports.CompleteBlueprintJobAsync(job.Id, result, cancellationToken);
+            await NotifyUploaderAsync(
+                job,
+                result.RowsRejected > 0 ? "warning" : "info",
+                $"Import completed: {job.FileName}",
+                $"{result.RowsRead - result.RowsRejected:N0} {job.ImportType} rows imported" +
+                (result.RowsRejected > 0 ? $"; {result.RowsRejected:N0} rows were rejected." : "."),
+                cancellationToken);
+            if (job.ImportType == ImportKinds.Telemetry)
+            {
+                await alarms.EvaluateAsync(null, cancellationToken);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogError(ex, "Import {JobId} failed", job.Id);
+            await FailAsync(job, "The file could not be imported. Check the API log for details.", null, cancellationToken);
         }
         finally
         {

@@ -7,7 +7,7 @@ public static class AssetEndpoints
 {
     public static IEndpointRouteBuilder MapAssetEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api").WithTags("Assets").RequireAuthorization();
+        var group = app.MapGroup("/api").WithTags("Assets").RequireAuthorization(Policies.RequireAnyUser);
 
         group.MapGet("/assets", async (ClaimsPrincipal user, IAssetRepository assets, CancellationToken cancellationToken) =>
                 Results.Ok(await assets.ListAsync(user.GetUserId(), null, cancellationToken)))

@@ -7,7 +7,7 @@ public static class MessageEndpoints
 {
     public static IEndpointRouteBuilder MapMessageEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/messages").WithTags("Messages").RequireAuthorization();
+        var group = app.MapGroup("/api/messages").WithTags("Messages").RequireAuthorization(Policies.RequireAnyUser);
 
         group.MapGet("/", async (
                 ClaimsPrincipal user,

@@ -11,6 +11,7 @@ public sealed record ImportJob(
     string UploadedBy,
     string FileName,
     string FileType,
+    string ImportType,
     long FileSizeBytes,
     string Status,
     int RowsRead,
@@ -27,10 +28,11 @@ public interface IImportRepository
         Guid userId,
         string fileName,
         string fileType,
+        string importType,
         long fileSizeBytes,
         CancellationToken cancellationToken);
 
-    Task<IReadOnlyList<ImportJob>> ListJobsAsync(int limit, CancellationToken cancellationToken);
+    Task<IReadOnlyList<ImportJob>> ListJobsAsync(int limit, Guid? uploadedBy, CancellationToken cancellationToken);
 
     Task<ImportJob?> GetJobAsync(Guid id, CancellationToken cancellationToken);
 
@@ -49,12 +51,16 @@ public interface IImportRepository
         CancellationToken cancellationToken);
 
     Task<ImportJob> FailJobAsync(Guid id, string reason, ParseResult? parsed, CancellationToken cancellationToken);
+
+    Task<ImportJob> CompleteBlueprintJobAsync(Guid id, BlueprintImportResult result, CancellationToken cancellationToken);
+
+    Task<string?> GetUploaderRoleAsync(Guid userId, CancellationToken cancellationToken);
 }
 
 public sealed class ImportRepository(NpgsqlDataSource dataSource) : IImportRepository
 {
     private const string SelectJob = """
-        SELECT j.id, j.user_id, u.email AS uploaded_by, j.file_name, j.file_type, j.file_size_bytes, j.status,
+        SELECT j.id, j.user_id, u.email AS uploaded_by, j.file_name, j.file_type, j.import_type, j.file_size_bytes, j.status,
                j.rows_read, j.rows_rejected, j.summary, j.errors, j.created_at, j.started_at, j.completed_at
         FROM industrial.data_import_jobs j
         JOIN auth.users u ON u.id = j.user_id
@@ -64,25 +70,33 @@ public sealed class ImportRepository(NpgsqlDataSource dataSource) : IImportRepos
         Guid userId,
         string fileName,
         string fileType,
+        string importType,
         long fileSizeBytes,
         CancellationToken cancellationToken)
     {
         await using var command = dataSource.CreateCommand("""
-            INSERT INTO industrial.data_import_jobs (user_id, file_name, file_type, file_size_bytes)
-            VALUES (@userId, @fileName, @fileType, @size)
+            INSERT INTO industrial.data_import_jobs (user_id, file_name, file_type, import_type, file_size_bytes)
+            VALUES (@userId, @fileName, @fileType, @importType, @size)
             RETURNING id
             """);
         command.Parameters.AddWithValue("userId", userId);
         command.Parameters.AddWithValue("fileName", fileName);
         command.Parameters.AddWithValue("fileType", fileType);
+        command.Parameters.AddWithValue("importType", importType);
         command.Parameters.AddWithValue("size", fileSizeBytes);
         var id = (Guid)(await command.ExecuteScalarAsync(cancellationToken))!;
         return (await GetJobAsync(id, cancellationToken))!;
     }
 
-    public async Task<IReadOnlyList<ImportJob>> ListJobsAsync(int limit, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<ImportJob>> ListJobsAsync(int limit, Guid? uploadedBy, CancellationToken cancellationToken)
     {
-        await using var command = dataSource.CreateCommand($"{SelectJob} ORDER BY j.created_at DESC LIMIT @limit");
+        await using var command = dataSource.CreateCommand($"""
+            {SelectJob}
+            WHERE (@uploadedBy::uuid IS NULL OR j.user_id = @uploadedBy)
+            ORDER BY j.created_at DESC
+            LIMIT @limit
+            """);
+        command.Parameters.AddWithValue("uploadedBy", (object?)uploadedBy ?? DBNull.Value);
         command.Parameters.AddWithValue("limit", limit);
         return await ReadJobsAsync(command, cancellationToken);
     }
@@ -222,6 +236,47 @@ public sealed class ImportRepository(NpgsqlDataSource dataSource) : IImportRepos
         return (await GetJobAsync(id, cancellationToken))!;
     }
 
+    public async Task<ImportJob> CompleteBlueprintJobAsync(
+        Guid id, BlueprintImportResult result, CancellationToken cancellationToken)
+    {
+        await using var command = dataSource.CreateCommand("""
+            UPDATE industrial.data_import_jobs
+            SET status = 'completed',
+                completed_at = now(),
+                rows_read = @rowsRead,
+                rows_rejected = @rowsRejected,
+                errors = @errors,
+                summary = jsonb_build_object(
+                    'rowsStaged', @rowsRead - @rowsRejected,
+                    'plantsInFile', 0,
+                    'assetsInFile', 0,
+                    'sensorsInFile', 0,
+                    'nonGoodQualityRows', 0,
+                    'plantsCreated', 0,
+                    'assetsCreated', 0,
+                    'sensorsCreated', 0,
+                    'readingsInserted', @rowsRead - @rowsRejected,
+                    'readingsUpdated', 0)
+            WHERE id = @id
+            """);
+        command.Parameters.AddWithValue("id", id);
+        command.Parameters.AddWithValue("rowsRead", result.RowsRead);
+        command.Parameters.AddWithValue("rowsRejected", result.RowsRejected);
+        command.Parameters.Add(new NpgsqlParameter("errors", NpgsqlDbType.Jsonb)
+        {
+            Value = JsonSerializer.Serialize(result.Errors, JsonSerializerOptions.Web)
+        });
+        await command.ExecuteNonQueryAsync(cancellationToken);
+        return (await GetJobAsync(id, cancellationToken))!;
+    }
+
+    public async Task<string?> GetUploaderRoleAsync(Guid userId, CancellationToken cancellationToken)
+    {
+        await using var command = dataSource.CreateCommand("SELECT auth.primary_role(@userId)");
+        command.Parameters.AddWithValue("userId", userId);
+        return await command.ExecuteScalarAsync(cancellationToken) as string;
+    }
+
     private static void AddResultParameters(NpgsqlCommand command, ParseResult parsed)
     {
         command.Parameters.AddWithValue("rowsRead", parsed.RowsRead);
@@ -244,6 +299,7 @@ public sealed class ImportRepository(NpgsqlDataSource dataSource) : IImportRepos
                 reader.Get<string>("uploaded_by"),
                 reader.Get<string>("file_name"),
                 reader.Get<string>("file_type"),
+                reader.Get<string>("import_type"),
                 reader.Get<long>("file_size_bytes"),
                 reader.Get<string>("status"),
                 reader.Get<int>("rows_read"),

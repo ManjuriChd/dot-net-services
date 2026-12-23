@@ -10,6 +10,7 @@ using Xyz.PredictiveAnalytics.Api.Messaging;
 using Xyz.PredictiveAnalytics.Api.Simulation;
 
 var builder = WebApplication.CreateBuilder(args);
+builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = 20 * 1024 * 1024);
 
 // Hosts such as Render and Railway assign the port through PORT.
 if (Environment.GetEnvironmentVariable("PORT") is { Length: > 0 } port)
@@ -35,6 +36,7 @@ builder.Services.Configure<SimulatorOptions>(builder.Configuration.GetSection(Si
 
 builder.Services.AddSingleton<IAuditLog, AuditLog>();
 builder.Services.AddSingleton<IImportRepository, ImportRepository>();
+builder.Services.AddSingleton<IBlueprintImportService, BlueprintImportService>();
 builder.Services.AddSingleton<IMessageRepository, MessageRepository>();
 builder.Services.AddSingleton<IAlertRepository, AlertRepository>();
 builder.Services.AddSingleton<IAssetRepository, AssetRepository>();
@@ -77,8 +79,10 @@ if (app.Environment.IsDevelopment())
 
 app.MapGet("/health", () => Results.Ok(new { status = "ok" })).ExcludeFromDescription();
 app.MapAuthEndpoints();
+app.MapPermissionEndpoints();
 app.MapDataImportEndpoints();
 app.MapDashboardEndpoints();
+app.MapPlatformEndpoints();
 app.MapAssetEndpoints();
 app.MapAlertEndpoints();
 app.MapMessageEndpoints();

@@ -37,7 +37,7 @@ public static class DashboardEndpoints
 {
     public static IEndpointRouteBuilder MapDashboardEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/dashboard").WithTags("Dashboard").RequireAuthorization();
+        var group = app.MapGroup("/api/dashboard").WithTags("Dashboard").RequireAuthorization(Policies.RequireAnyUser);
 
         group.MapGet("/admin-summary", GetAdminSummaryAsync)
             .RequireAuthorization(Policies.AdminOnly)
@@ -110,7 +110,7 @@ public static class DashboardEndpoints
             quality,
             usersByRole,
             await imports.GetLastCompletedJobAsync(cancellationToken),
-            await imports.ListJobsAsync(10, cancellationToken)));
+            await imports.ListJobsAsync(10, null, cancellationToken)));
     }
 
     private static async Task<IResult> GetOpsSummaryAsync(

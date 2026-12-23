@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Options;
 using Xyz.PredictiveAnalytics.Api.Audit;
 
@@ -19,15 +20,19 @@ public static class AuthEndpoints
         group.MapPost("/login", LoginAsync)
             .AllowAnonymous()
             .RequireRateLimiting(RateLimitPolicies.Login)
-            .WithSummary("Sign in. Returns a 2-hour access token and sets the refresh token as an HttpOnly cookie.");
+            .WithSummary("Sign in. Returns a 30-minute access token, freezes table permissions, and sets the refresh cookie.");
 
         group.MapPost("/refresh", RefreshAsync)
             .AllowAnonymous()
-            .WithSummary("Exchange the refresh cookie for a new 2-hour access token. Rotates the refresh token.");
+            .WithSummary("Exchange the refresh cookie for a new 30-minute access token. Rotates the refresh token.");
 
         group.MapPost("/logout", LogoutAsync)
             .AllowAnonymous()
-            .WithSummary("Revoke the session. Its refresh token and every access token issued for it stop working.");
+            .WithSummary("Revoke the session and its permission snapshot. Its access tokens get 401 at once.");
+
+        group.MapPost("/users/{userId:guid}/force-logout", ForceLogoutAsync)
+            .RequireAuthorization(Policies.AdminOnly)
+            .WithSummary("Revoke every session for a user and drop the cached permission snapshots. Admin only.");
 
         group.MapGet("/me", MeAsync)
             .RequireAuthorization()
@@ -40,6 +45,8 @@ public static class AuthEndpoints
         LoginRequest request,
         HttpContext http,
         IAuthRepository repository,
+        IPermissionStore permissions,
+        IMemoryCache cache,
         TokenService tokens,
         IOptions<AuthOptions> options,
         IAuditLog audit,
@@ -64,6 +71,8 @@ public static class AuthEndpoints
         }
 
         var sessionId = Guid.NewGuid();
+        var snapshot = await permissions.CreateSnapshotAsync(user.Id, sessionId, cancellationToken);
+        cache.Set(PermissionCache.Key(sessionId), snapshot, TimeSpan.FromMinutes(30));
         var refreshToken = TokenService.NewRefreshToken();
         var refreshExpiresAt = tokens.NextRefreshTokenExpiry();
         await repository.StartSessionAsync(
@@ -115,20 +124,31 @@ public static class AuthEndpoints
     private static async Task<IResult> LogoutAsync(
         HttpContext http,
         IAuthRepository repository,
+        IPermissionStore permissions,
+        IMemoryCache cache,
         IOptions<AuthOptions> options,
         IAuditLog audit,
         CancellationToken cancellationToken)
     {
         var settings = options.Value;
         Guid? userId = null;
+        var sessionId = http.User.GetSessionId();
 
         if (http.Request.Cookies.TryGetValue(settings.RefreshCookieName, out var presented) && !string.IsNullOrEmpty(presented))
         {
-            userId = await repository.EndSessionByRefreshTokenAsync(TokenService.HashRefreshToken(presented), cancellationToken);
+            var closed = await repository.EndSessionByRefreshTokenAsync(TokenService.HashRefreshToken(presented), cancellationToken);
+            userId = closed?.UserId;
+            sessionId ??= closed?.SessionId;
         }
-        else if (http.User.GetSessionId() is { } sessionId)
+        else if (sessionId is { } fromToken)
         {
-            userId = await repository.EndSessionAsync(sessionId, cancellationToken);
+            userId = await repository.EndSessionAsync(fromToken, cancellationToken);
+        }
+
+        if (sessionId is { } revokedSession)
+        {
+            await permissions.RevokeSnapshotAsync(revokedSession, cancellationToken);
+            cache.Remove(PermissionCache.Key(revokedSession));
         }
 
         ClearRefreshCookie(http, settings);
@@ -137,6 +157,29 @@ public static class AuthEndpoints
             await audit.WriteAsync(userId, "logout", "session", null, null, cancellationToken);
         }
 
+        return Results.NoContent();
+    }
+
+    private static async Task<IResult> ForceLogoutAsync(
+        Guid userId,
+        IAuthRepository repository,
+        IPermissionStore permissions,
+        IMemoryCache cache,
+        IAuditLog audit,
+        ClaimsPrincipal admin,
+        CancellationToken cancellationToken)
+    {
+        foreach (var sessionId in await repository.EndUserSessionsAsync(userId, cancellationToken))
+        {
+            cache.Remove(PermissionCache.Key(sessionId));
+        }
+
+        foreach (var sessionId in await permissions.RevokeUserSnapshotsAsync(userId, cancellationToken))
+        {
+            cache.Remove(PermissionCache.Key(sessionId));
+        }
+
+        await audit.WriteAsync(admin.GetUserId(), "force_logout", "user", userId.ToString(), null, cancellationToken);
         return Results.NoContent();
     }
 

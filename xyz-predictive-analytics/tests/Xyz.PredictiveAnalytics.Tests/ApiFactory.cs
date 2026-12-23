@@ -32,6 +32,7 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
         {
             services.AddSingleton<IAuthRepository>(Auth);
             services.AddSingleton<IImportRepository>(Imports);
+            services.AddSingleton<IPermissionStore, FakePermissionStore>();
             services.AddSingleton<IAuditLog, NullAuditLog>();
 
             var backgroundServices = services
@@ -110,10 +111,31 @@ public sealed class FakeAuthRepository : IAuthRepository
         return new RotatedSession(user!, current.SessionId);
     }
 
-    public Task<Guid?> EndSessionByRefreshTokenAsync(byte[] presentedHash, CancellationToken cancellationToken) =>
-        _tokens.TryGetValue(Convert.ToHexString(presentedHash), out var token)
-            ? EndSessionAsync(token.SessionId, cancellationToken)
-            : Task.FromResult<Guid?>(null);
+    public Task<EndedSession?> EndSessionByRefreshTokenAsync(byte[] presentedHash, CancellationToken cancellationToken)
+    {
+        if (!_tokens.TryGetValue(Convert.ToHexString(presentedHash), out var token))
+        {
+            return Task.FromResult<EndedSession?>(null);
+        }
+
+        EndSessionAsync(token.SessionId, cancellationToken);
+        return Task.FromResult<EndedSession?>(new EndedSession(token.UserId, token.SessionId));
+    }
+
+    public Task<IReadOnlyList<Guid>> EndUserSessionsAsync(Guid userId, CancellationToken cancellationToken)
+    {
+        var ids = new List<Guid>();
+        lock (_gate)
+        {
+            foreach (var token in _tokens.Values.Where(t => t.UserId == userId && !t.Revoked))
+            {
+                token.Revoked = true;
+                ids.Add(token.SessionId);
+            }
+        }
+
+        return Task.FromResult<IReadOnlyList<Guid>>(ids.Distinct().ToList());
+    }
 
     public Task<Guid?> EndSessionAsync(Guid sessionId, CancellationToken cancellationToken)
     {
@@ -140,17 +162,21 @@ public sealed class FakeImportRepository : IImportRepository
 
     public IReadOnlyCollection<ImportJob> Jobs => _jobs.Values.ToList();
 
-    public Task<ImportJob> CreateJobAsync(Guid userId, string fileName, string fileType, long fileSizeBytes,
+    public Task<ImportJob> CreateJobAsync(Guid userId, string fileName, string fileType, string importType, long fileSizeBytes,
         CancellationToken cancellationToken)
     {
-        var job = new ImportJob(Guid.NewGuid(), userId, "admin@xyz.local", fileName, fileType, fileSizeBytes, "queued",
+        var job = new ImportJob(Guid.NewGuid(), userId, "admin@xyz.local", fileName, fileType, importType, fileSizeBytes, "queued",
             0, 0, null, JsonDocument.Parse("[]").RootElement.Clone(), DateTimeOffset.UtcNow, null, null);
         _jobs[job.Id] = job;
         return Task.FromResult(job);
     }
 
-    public Task<IReadOnlyList<ImportJob>> ListJobsAsync(int limit, CancellationToken cancellationToken) =>
-        Task.FromResult<IReadOnlyList<ImportJob>>(_jobs.Values.OrderByDescending(j => j.CreatedAt).Take(limit).ToList());
+    public Task<IReadOnlyList<ImportJob>> ListJobsAsync(int limit, Guid? uploadedBy, CancellationToken cancellationToken) =>
+        Task.FromResult<IReadOnlyList<ImportJob>>(_jobs.Values
+            .Where(j => uploadedBy is null || j.UserId == uploadedBy)
+            .OrderByDescending(j => j.CreatedAt)
+            .Take(limit)
+            .ToList());
 
     public Task<ImportJob?> GetJobAsync(Guid id, CancellationToken cancellationToken) =>
         Task.FromResult(_jobs.GetValueOrDefault(id));
@@ -168,4 +194,75 @@ public sealed class FakeImportRepository : IImportRepository
 
     public Task<ImportJob> FailJobAsync(Guid id, string reason, ParseResult? parsed, CancellationToken cancellationToken) =>
         throw new NotSupportedException();
+
+    public Task<ImportJob> CompleteBlueprintJobAsync(Guid id, BlueprintImportResult result, CancellationToken cancellationToken) =>
+        throw new NotSupportedException();
+
+    public Task<string?> GetUploaderRoleAsync(Guid userId, CancellationToken cancellationToken) =>
+        Task.FromResult<string?>("admin");
+}
+
+public sealed class FakePermissionStore : IPermissionStore
+{
+    private readonly Dictionary<Guid, Dictionary<string, TablePermission>> _snapshots = new();
+    private readonly List<PermissionRow> _rows =
+    [
+        new(Guid.Parse("11111111-1111-1111-1111-111111111111"), "admin", "ops.import_jobs", true, true, 1, DateTimeOffset.UtcNow),
+        new(Guid.Parse("22222222-2222-2222-2222-222222222222"), "manager", "ops.import_jobs", true, false, 1, DateTimeOffset.UtcNow),
+        new(Guid.Parse("33333333-3333-3333-3333-333333333333"), "user", "ops.import_jobs", true, true, 1, DateTimeOffset.UtcNow),
+        new(Guid.Parse("44444444-4444-4444-4444-444444444444"), "admin", "core.assets", true, true, 1, DateTimeOffset.UtcNow)
+    ];
+
+    public Task<IReadOnlyDictionary<string, TablePermission>> CreateSnapshotAsync(
+        Guid userId, Guid sessionId, CancellationToken cancellationToken)
+    {
+        var snapshot = DefaultSnapshot(userId);
+        _snapshots[sessionId] = snapshot;
+        return Task.FromResult<IReadOnlyDictionary<string, TablePermission>>(snapshot);
+    }
+
+    public Task<IReadOnlyDictionary<string, TablePermission>?> GetSnapshotAsync(
+        Guid sessionId, CancellationToken cancellationToken) =>
+        Task.FromResult<IReadOnlyDictionary<string, TablePermission>?>(
+            _snapshots.TryGetValue(sessionId, out var snapshot) ? snapshot : null);
+
+    public Task RevokeSnapshotAsync(Guid sessionId, CancellationToken cancellationToken)
+    {
+        _snapshots.Remove(sessionId);
+        return Task.CompletedTask;
+    }
+
+    public Task<IReadOnlyList<Guid>> RevokeUserSnapshotsAsync(Guid userId, CancellationToken cancellationToken)
+    {
+        var ids = _snapshots.Keys.ToList();
+        _snapshots.Clear();
+        return Task.FromResult<IReadOnlyList<Guid>>(ids);
+    }
+
+    public Task<IReadOnlyList<PermissionRow>> ListAsync(CancellationToken cancellationToken) =>
+        Task.FromResult<IReadOnlyList<PermissionRow>>(_rows);
+
+    public Task<int?> UpdateAsync(Guid id, bool canRead, bool canWrite, int expectedVersion, Guid adminId, CancellationToken cancellationToken)
+    {
+        var index = _rows.FindIndex(row => row.Id == id);
+        if (index < 0 || _rows[index].Version != expectedVersion)
+        {
+            return Task.FromResult<int?>(null);
+        }
+
+        var current = _rows[index];
+        _rows[index] = current with { CanRead = canRead, CanWrite = canWrite, Version = current.Version + 1 };
+        return Task.FromResult<int?>(current.Version + 1);
+    }
+
+    private static Dictionary<string, TablePermission> DefaultSnapshot(Guid userId)
+    {
+        var writeImports = userId == FakeAuthRepository.Admin.Id || userId == FakeAuthRepository.User.Id;
+        return new Dictionary<string, TablePermission>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["ops.import_jobs"] = new(true, writeImports),
+            ["core.assets"] = new(true, userId == FakeAuthRepository.Admin.Id),
+            ["telemetry.sensor_readings"] = new(true, writeImports)
+        };
+    }
 }
