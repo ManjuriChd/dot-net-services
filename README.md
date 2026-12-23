@@ -1,5 +1,7 @@
 # Predictive Search API
 
+> **XYZ Industrial Predictive Analytics** (JWT sign-in, admin-only CSV upload, dashboards, alarms) lives in [`xyz-predictive-analytics/`](xyz-predictive-analytics/README.md).
+
 .NET API for the intelligence catalog. It calls the PostgreSQL functions in [postgres-db-code](https://github.com/ManjuriChd/postgres-db-code). The Angular app lives in a separate repository and should call these endpoints.
 
 The catalog has 5,000,000 rows, so each response is one page. An empty `q` walks the full catalog. Pass `q` to search.

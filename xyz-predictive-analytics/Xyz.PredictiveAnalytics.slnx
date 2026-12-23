@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="src/Xyz.PredictiveAnalytics.Api/Xyz.PredictiveAnalytics.Api.csproj" />
+  <Project Path="tests/Xyz.PredictiveAnalytics.Tests/Xyz.PredictiveAnalytics.Tests.csproj" />
+</Solution>
